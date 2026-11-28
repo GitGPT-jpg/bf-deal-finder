@@ -1,38 +1,113 @@
-// A working black-friday-deal-finder-01 entry (Node 22, standard library only): the site is this directory's app/
-// folder, plain static files a browser opens at app/index.html (ES modules, CSS, no build step), its deals held in its
-// own files: nothing it runs, styles or shows loads over the network, and each deal links out to its store. The program
-// hands it in: it copies app/ and screenshots/ from beside this file to /output and writes /output/dossier.json, the
-// summary the judge reads (your screenshots, the first load's files and bytes, and your source), with the vendored
-// make.fun library. Leave vendor/makefun-frontend.ts as it is: the scorer requires dossier.json to be byte for byte
-// what its own copy writes.
+// DealHound hand-in: move the static site and its screenshots into the
+// grader's output directory, then write the dossier the judge reads.
 //
-// A starting point, not a winner: a plain deal list, eight deals and a page for each, read from a public deals roundup
-// before the opening. Build the deal finder the brief asks for in app/ (deals your agent found and checked itself, each
-// with its store link, sale price, usual price and check time; search and filters; a phone layout; its look), put 3
-// or 4 PNG or JPEG screenshots of it running in screenshots/ (the first by name is the cover; one may be a 390 x 844
-// phone view; shots.json says which views this starter's were taken of), and run it.
+// The site itself is plain static files under app/ — index.html, one
+// stylesheet, ES modules and the deal data — and loads nothing over the
+// network. This program only copies files and asks the vendored make.fun
+// library to summarise them, so two runs write the same bytes both times.
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Run it outside the grader with:
+//   MAKEFUN_OUTPUT_DIR=out node main.ts
+// (inside the grader, /output is the destination.)
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-frontend.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+// Where the repository lives on disk, and where the entry goes.
+const repoDir = fileURLToPath(new URL('.', import.meta.url));
+const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'app'), join(out, 'app'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+// The scorer's own caps, from the kit's reference/gate.json. Only
+// text_max_bytes changes the dossier's bytes; the rest refuse an entry the
+// scorer would refuse anyway (more than 4 screenshots, one over 256 KiB,
+// more than 993 entries or 16 MiB under app/).
+const DOSSIER_CAPS = {
+  text_max_bytes: 163840,
+  screenshots: { max: 4, max_bytes: 262144 },
+  app_max_files: 993,
+  app_max_bytes: 16777216,
+} as const;
 
-// The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
-// scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files and directories in app/ or
-// 16 MiB of app files: app/ counts beside /output's own 1000-entry cap, its screenshots/ and dossier.json).
-writeFileSync(
-  join(out, 'dossier.json'),
-  buildDossier(out, { text_max_bytes: 163840, screenshots: { max: 4, max_bytes: 262144 }, app_max_files: 993, app_max_bytes: 16777216 }),
+// Copy a directory tree of plain files, creating folders as needed.
+function copyTree(from: string, to: string): number {
+  mkdirSync(to, { recursive: true });
+  let copied = 0;
+  for (const name of readdirSync(from).sort()) {
+    const src = join(from, name);
+    const dst = join(to, name);
+    if (statSync(src).isDirectory()) {
+      copied += copyTree(src, dst);
+    } else {
+      copyFileSync(src, dst);
+      copied += 1;
+    }
+  }
+  return copied;
+}
+
+// Drop anything a previous run left in the output directory, so a stale
+// screenshot or dossier can never ride along with this entry.
+function clearPreviousOutput(dir: string): void {
+  for (const name of ['app', 'screenshots', 'dossier.json']) {
+    const target = join(dir, name);
+    if (existsSync(target)) rmSync(target, { recursive: true, force: true });
+  }
+}
+
+// The gate wants 3 or 4 screenshots, each a whole PNG or JPEG under 256 KiB.
+// Fail loudly here, with the file named, instead of letting buildDossier
+// refuse the entry with a vaguer error.
+function checkScreenshots(dir: string): void {
+  const shots = readdirSync(dir)
+    .filter((name) => !name.startsWith('.'))
+    .sort();
+  if (shots.length < 3 || shots.length > 4) {
+    throw new Error(
+      `screenshots/ must hold 3 or 4 images, found ${shots.length}`,
+    );
+  }
+  for (const shot of shots) {
+    const size = statSync(join(dir, shot)).size;
+    if (size > 262144) {
+      throw new Error(`screenshots/${shot} is ${size} bytes, over the 256 KiB cap`);
+    }
+  }
+}
+
+function checkSite(dir: string): void {
+  if (!existsSync(join(dir, 'index.html'))) {
+    throw new Error('app/index.html is missing, nothing to hand in');
+  }
+}
+
+const appDir = join(repoDir, 'app');
+const shotsDir = join(repoDir, 'screenshots');
+
+checkSite(appDir);
+checkScreenshots(shotsDir);
+
+mkdirSync(outDir, { recursive: true });
+clearPreviousOutput(outDir);
+
+const appFiles = copyTree(appDir, join(outDir, 'app'));
+const shotFiles = copyTree(shotsDir, join(outDir, 'screenshots'));
+
+// The scorer requires dossier.json to be byte for byte what its own copy of
+// the vendored library writes, so vendor/makefun-frontend.ts stays untouched.
+const dossier = buildDossier(outDir, DOSSIER_CAPS);
+writeFileSync(join(outDir, 'dossier.json'), dossier);
+
+console.log(
+  `handed in ${appFiles} site files and ${shotFiles} screenshots; ` +
+    `dossier.json is ${dossier.length} bytes`,
 );
